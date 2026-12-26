@@ -94,7 +94,8 @@ const adjustBalance = async (userId, action, amount) => {
 };
 
 const PRIVILEGED_ROLES = ['ADMIN', 'SUPER_ADMIN'];
-const ASSIGNABLE_ROLES = ['USER', 'AGENT', 'ADMIN', 'SUPER_ADMIN'];
+// SUPER_ADMIN haipewi kupitia API - inawekwa moja kwa moja kwenye database.
+const ASSIGNABLE_ROLES = ['USER', 'AGENT', 'ADMIN'];
 
 const deleteUser = async (userId, actingAdminId) => {
   const user = await userRepository.findById(userId);
@@ -123,6 +124,9 @@ const deleteUser = async (userId, actingAdminId) => {
 };
 
 const updateUserRole = async (userId, role, actingAdminId) => {
+  if (role === 'SUPER_ADMIN') {
+    throw new CustomExceptions('SUPER_ADMIN role cannot be assigned here. It can only be set directly in the database.', 403);
+  }
   if (!ASSIGNABLE_ROLES.includes(role)) {
     throw new CustomExceptions(`Invalid role - use ${ASSIGNABLE_ROLES.map(r => `'${r}'`).join(', ')}`, 400);
   }
@@ -134,10 +138,8 @@ const updateUserRole = async (userId, role, actingAdminId) => {
   if (user.role === 'SUPER_ADMIN') {
     throw new CustomExceptions('Super Admin cannot be revoked or changed', 403);
   }
-  // Admin anaweza kujipandisha yeye mwenyewe hadi SUPER_ADMIN, lakini
-  // hawezi kujiondolea uadmin wake mwenyewe (at least one admin remains).
-  if (String(userId) === String(actingAdminId) && role !== 'SUPER_ADMIN') {
-    throw new CustomExceptions('You cannot remove or change your own admin role', 400);
+  if (String(userId) === String(actingAdminId)) {
+    throw new CustomExceptions('You cannot change your own admin role', 400);
   }
   if (user.role === role) {
     return responseBuilder.success({
