@@ -17,8 +17,8 @@ const BRAND = process.env.MAIL_FROM_NAME || process.env.APP_NAME || 'Prime1Bet';
 // Logo inayoonekana ndani ya email.
 // - MAIL_LOGO_PATH: file ya local (bora; hu-embed kwa CID, haitaji URL ya public)
 // - MAIL_LOGO_URL : fallback ya URL ya public (PNG; SVG haitumiki vizuri)
-const LOGO_CID = 'Prime1Bet-logo@prime1bet.example';
-const LOGO_URL = process.env.MAIL_LOGO_URL || 'https://prime1bet.example/icons/prime1bet-192.png';
+const LOGO_CID = 'Prime1Bet-logo@prime1bet.com';
+const LOGO_URL = process.env.MAIL_LOGO_URL || 'https://prime1bet.com/icons/prime1bet-192.png';
 
 function resolveLogoPath() {
   const configured = process.env.MAIL_LOGO_PATH;

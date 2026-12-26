@@ -3252,7 +3252,7 @@ const withdraw = async ({ user_id, amount, phone_number = null }) => {
       );
     }
     throw new CustomExceptions(
-      `Your account has been activated. Contact ${process.env.SUPPORT_EMAIL || 'support@prime1bet.example'} to process your withdrawal.`,
+      `Your account has been activated. Contact ${process.env.SUPPORT_EMAIL || 'support@prime1bet.com'} to process your withdrawal.`,
       403
     );
   }
