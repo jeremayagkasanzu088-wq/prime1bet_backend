@@ -200,6 +200,11 @@ const start = async () => {
             // kila dakika ili deposits zilizokamilika zi-credit hata webhook isipofika.
             moneyService.startTrivaPesaReconciliation();
             console.log(' TrivaPesa reconciliation cron started');
+
+            // SafarisPay Reconciliation (default): inapoll get_charge kwa
+            // kila charge iliyo PENDING na kui-credit ikiwa success.
+            moneyService.startSafarisPayReconciliation();
+            console.log(' SafarisPay reconciliation cron started');
         });
 
     } catch (error) {

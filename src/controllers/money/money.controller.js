@@ -124,6 +124,30 @@ async function dalipayWebhook(req, res, next) {
   }
 }
 
+// POST /api/money/safarispay-webhook - PUBLIC webhook (no auth).
+// Raw body inatumika kuthibitisha X-SafarisPay-Signature (HMAC-SHA256).
+async function safarisPayWebhook(req, res, next) {
+  try {
+    const raw = req.rawBody ? req.rawBody.toString('utf8') : JSON.stringify(req.body || {});
+    const signature = req.headers['x-safarispay-signature'];
+    const { status, body } = await moneyService.safarisPayWebhook(raw, signature);
+    return res.status(status).json(body);
+  } catch (err) {
+    console.error('SafarisPay Webhook handled error:', err.message);
+    return res.status(200).json({ message: 'Webhook received', status: 'accepted' });
+  }
+}
+
+// POST /api/money/safarispay/reconcile - ADMIN forces the SafarisPay reconciliation sweep now
+async function safarisPayReconcile(req, res, next) {
+  try {
+    const result = await moneyService.runSafarisPayReconciliation();
+    return res.status(result.status).json(result);
+  } catch (err) {
+    next(err);
+  }
+}
+
 // POST /api/money/trivapesa-webhook - PUBLIC webhook (no auth).
 // Raw body inatumika kuthibitisha X-TrivaPesa-Signature (HMAC-SHA256).
 async function trivaPesaWebhook(req, res, next) {
@@ -281,6 +305,9 @@ module.exports = {
   getProviderKeys,
   updateProviderKeys,
   checkDepositStatus,
+  // SafarisPay
+  safarisPayWebhook,
+  safarisPayReconcile,
   // TrivaPesa
   trivaPesaWebhook,
   trivaPesaReconcile,

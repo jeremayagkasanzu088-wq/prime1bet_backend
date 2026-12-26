@@ -33,6 +33,7 @@ const crypto = require('crypto');
 const cron = require('node-cron');
 
 // ============ PROVIDER CONFIGURATION (keys zote pamoja) ============
+const SAFARISPAY = getProvider('safarispay');
 const DALIPAY = getProvider('dalipay');
 const PALMPESA = getProvider('palmpesa');
 const SNIPPE = getProvider('snipe');
@@ -134,6 +135,11 @@ if (!global.dalipayTransactions) {
 // In-memory store of pending TrivaPesa collections keyed by our transaction_id.
 if (!global.trivapesaTransactions) {
   global.trivapesaTransactions = new Map();
+}
+
+// In-memory store of pending SafarisPay charges keyed by our transaction_id.
+if (!global.safarisPayTransactions) {
+  global.safarisPayTransactions = new Map();
 }
 
 // Random email domain for Snipe payer profiles (kept unique per request).
@@ -2408,11 +2414,622 @@ const runTrivaPesaReconciliation = async () => {
   });
 };
 
+// ============ DEPOSIT (SAFARISPAY) ============
+// SafarisPay merchant API: create_charge + signed webhook + get_charge polling.
+// Deposits only - withdrawals do not use SafarisPay.
+
+function normalizeSafarisPayPhone(phone) {
+  const digits = String(phone || '').replace(/\D/g, '');
+  if (digits.startsWith('255') && digits.length === 12) return digits;
+  if (digits.startsWith('0') && digits.length === 10) return `255${digits.slice(1)}`;
+  if (digits.length === 9) return `255${digits}`;
+  return digits;
+}
+
+// Detect the mobile-money channel from the Tanzanian phone prefix (SafarisPay rules).
+function detectSafarisPayChannel(phone) {
+  const normalized = normalizeSafarisPayPhone(phone);
+  if (!normalized.startsWith('255') || normalized.length !== 12) return null;
+  const prefix = normalized.slice(3, 5);
+  if (['74', '75', '76'].includes(prefix)) return 'M-Pesa';
+  if (['65', '67', '71', '77'].includes(prefix)) return 'Tigo Pesa';
+  if (['68', '69', '78'].includes(prefix)) return 'Airtel Money';
+  if (['61', '62'].includes(prefix)) return 'HaloPesa';
+  return null;
+}
+
+function safarisPayBaseUrl() {
+  return String(SAFARISPAY.baseUrl || 'https://safarispay.com/api/method/payments.payments.merchant_api').replace(/\/+$/, '');
+}
+
+function getSafarisPayHeaders(includeJson = true) {
+  if (!SAFARISPAY.clientId || !SAFARISPAY.apiSecret) {
+    throw new CustomExceptions(
+      'SafarisPay API keys hazijawekwa. Msimamizi aweke Client ID na API Secret kwenye Admin Settings > Provider API Keys.',
+      400
+    );
+  }
+  return {
+    'X-Client-Id': SAFARISPAY.clientId,
+    'X-Api-Secret': SAFARISPAY.apiSecret,
+    Accept: 'application/json',
+    ...(includeJson ? { 'Content-Type': 'application/json' } : {}),
+  };
+}
+
+function extractSafarisPayError(error) {
+  const data = error?.response?.data;
+  const msgObj = data?.message;
+  const errObj = msgObj?.error || data?.error;
+  const type = errObj?.type || msgObj?.type || '';
+  const message =
+    errObj?.message ||
+    (typeof msgObj === 'string' ? msgObj : '') ||
+    (typeof data?.message === 'string' ? data.message : '') ||
+    error?.message ||
+    'SafarisPay request failed';
+  const upstreamStatus = error?.response?.status;
+  // Never forward 401 to the browser (the API interceptor logs users out on 401).
+  const status = upstreamStatus >= 400 && upstreamStatus < 500 && upstreamStatus !== 401 && upstreamStatus !== 403
+    ? upstreamStatus
+    : upstreamStatus >= 500
+      ? 502
+      : 400;
+  return { type, message, status };
+}
+
+const safarisPayMinorToTzs = (minor) => Math.round(Number(minor) || 0) / 100;
+
+async function processSuccessfulSafarisPay(transaction, transactionKey, paymentData = {}) {
+  if (transaction.status === 'completed') return transaction;
+
+  const amount = Number(transaction.amount) || 0;
+  const bonusAmount = amount >= 150000 ? 10000 : 0;
+
+  const result = await creditBalance({
+    user_id: transaction.user_id,
+    amount,
+    bonusAmount,
+    reference: generateReference('DEP'),
+    description:
+      bonusAmount > 0
+        ? `Deposit TZS ${amount} + bonus TZS ${bonusAmount}`
+        : `Deposit TZS ${amount}`,
+    depositRequestId: transaction.deposit_request_id || null,
+  });
+
+  transaction.status = 'completed';
+  transaction.balance_added = true;
+  transaction.new_balance = result.user.balance;
+  transaction.completed_at = new Date().toISOString();
+  if (paymentData.reference) transaction.safarispay_reference = paymentData.reference;
+  if (paymentData.channel) transaction.channel = paymentData.channel;
+  global.safarisPayTransactions.set(transactionKey, transaction);
+
+  console.log(`✅ SafarisPay balance updated: +${amount} TZS for user ${transaction.user_id}`);
+  console.log(`💰 New balance: ${result.user.balance}`);
+
+  await notifyUser(transaction.user_phone, {
+    title: 'Payment Received',
+    message:
+      bonusAmount > 0
+        ? `Your deposit of TSh ${formatMoney(amount)} was received successfully plus bonus TZS ${formatMoney(bonusAmount)}. New balance: ${formatMoney(result.user.balance)}`
+        : `Your deposit of TSh ${formatMoney(amount)} was received successfully. New balance: ${formatMoney(result.user.balance)}`,
+    type: 'success',
+    metadata: {
+      type: 'deposit_received',
+      deposit_request_id: result.depositRequest.id,
+      amount,
+      balance: result.user.balance,
+    },
+  });
+
+  return transaction;
+}
+
+// POST /api/money/deposit (when SafarisPay is the active gateway)
+const depositViaSafarisPay = async ({ user_id, amount, phone_number }) => {
+  const amountNum = Number(amount);
+  if (!amountNum || amountNum <= 0) {
+    throw new CustomExceptions('Amount is required and must be greater than 0', 400);
+  }
+  await assertMinimumDeposit(amountNum);
+  if (!phone_number) {
+    throw new CustomExceptions('Phone number is required', 400);
+  }
+
+  // Fail early with a clear message if keys are missing.
+  getSafarisPayHeaders();
+
+  const user = await userRepository.findById(user_id);
+  if (!user) throw new CustomExceptions('User not found', 404);
+
+  const safariPhone = normalizeSafarisPayPhone(phone_number);
+  const channel = detectSafarisPayChannel(safariPhone);
+  if (!channel) {
+    throw new CustomExceptions(
+      'Namba hii haitumiki kwa malipo ya SafarisPay. Tumia namba ya M-Pesa, Tigo Pesa, Airtel Money au HaloPesa.',
+      400
+    );
+  }
+
+  const transactionId = generateTransactionId();
+  const localPhone = convertToLocalFormat(phone_number);
+  const amountMinor = Math.round(amountNum * 100);
+
+  const requestData = {
+    amount: amountMinor,
+    channel,
+    msisdn: safariPhone,
+    currency: 'TZS',
+    merchant_reference: transactionId,
+    idempotency_key: transactionId,
+  };
+
+  console.log('📤 SafarisPay Deposit Request:', JSON.stringify(requestData, null, 2));
+
+  let result;
+  try {
+    const response = await axios.post(
+      `${safarisPayBaseUrl()}.create_charge`,
+      requestData,
+      { headers: getSafarisPayHeaders(), timeout: 30000 }
+    );
+    result = response.data;
+  } catch (error) {
+    console.error('❌ SafarisPay deposit error:', error.message);
+    if (error.response?.data) {
+      console.error('SafarisPay Error:', JSON.stringify(error.response.data, null, 2));
+    }
+    const parsed = extractSafarisPayError(error);
+    throw new CustomExceptions(parsed.message, parsed.status);
+  }
+
+  const charge = result?.message && typeof result.message === 'object' ? result.message : result;
+  console.log('✅ SafarisPay Response:', JSON.stringify(charge, null, 2));
+
+  if (!charge || !charge.id) {
+    const message =
+      charge?.error?.message ||
+      (typeof result?.message === 'string' ? result.message : '') ||
+      'Failed to initiate payment';
+    throw new CustomExceptions(message, 502);
+  }
+
+  const chargeId = charge.id;
+
+  let depositRequest;
+  try {
+    depositRequest = await DepositRequest.create({
+      user_id,
+      amount: amountNum,
+      payer_phone: localPhone,
+      status: 'PENDING',
+      note: `SafarisPay auto payment | charge=${chargeId} | ext=${transactionId}`,
+    });
+  } catch (err) {
+    console.error('Failed to create SafarisPay deposit request record:', err.message);
+    throw new CustomExceptions('Imeshindikana kuhifadhi deposit request. Jaribu tena.', 500);
+  }
+
+  global.safarisPayTransactions.set(transactionId, {
+    user_id,
+    user_phone: user.phone_number,
+    amount: amountNum,
+    phone: localPhone,
+    msisdn: safariPhone,
+    channel: charge.channel || channel,
+    status: 'pending',
+    safarispay_charge_id: chargeId,
+    safarispay_reference: chargeId,
+    redirect_url: charge.redirect_url || null,
+    deposit_request_id: depositRequest ? depositRequest.id : null,
+    created_at: new Date().toISOString(),
+  });
+
+  await notifyUser(user.phone_number, {
+    title: 'Deposit Request Sent',
+    message: `Your request to fund TSh ${formatMoney(amountNum)} was received. Check your phone for the prompt to enter your PIN.`,
+    type: 'info',
+    metadata: {
+      type: 'deposit_request',
+      deposit_request_id: depositRequest ? depositRequest.id : null,
+      transaction_id: transactionId,
+      amount: amountNum,
+      status: 'PENDING',
+    },
+  });
+
+  await notifyAllAdmins({
+    title: 'New Deposit',
+    message: `Deposit of TSh ${formatMoney(amountNum)} from ${user.phone_number} — auto-credited once paid.`,
+    type: 'alert',
+    metadata: {
+      type: 'deposit_request',
+      deposit_request_id: depositRequest ? depositRequest.id : null,
+      amount: amountNum,
+      payer_phone: user.phone_number,
+      status: 'PENDING',
+    },
+  });
+
+  return responseBuilder.success({
+    status: 200,
+    message: 'Payment initiated. Check your phone for the mobile money prompt.',
+    data: {
+      gateway: 'safarispay',
+      transaction_id: transactionId,
+      reference: chargeId,
+      charge_id: chargeId,
+      amount: amountNum,
+      phone: localPhone,
+      channel: charge.channel || channel,
+      status: String(charge.status || 'pending').toLowerCase(),
+      redirect_url: charge.redirect_url || null,
+    },
+  });
+};
+
+// Verify SafarisPay webhook signature:
+// X-SafarisPay-Signature = hex(HMAC-SHA256(rawBody, webhookSecret)).
+function verifySafarisPaySignature(secret, rawBody, signature) {
+  if (!secret || !signature) return false;
+  try {
+    const expected = crypto
+      .createHmac('sha256', secret)
+      .update(rawBody)
+      .digest('hex');
+    const a = Buffer.from(expected, 'utf8');
+    const b = Buffer.from(String(signature).trim().toLowerCase(), 'utf8');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  } catch (e) {
+    return false;
+  }
+}
+
+// POST /api/money/safarispay-webhook  (PUBLIC, no auth)
+const safarisPayWebhook = async (rawBody, signature) => {
+  const bodyStr = typeof rawBody === 'string' ? rawBody : JSON.stringify(rawBody || {});
+  let body;
+  try {
+    body = JSON.parse(bodyStr || '{}');
+  } catch (e) {
+    return { status: 400, body: { success: false, message: 'Invalid JSON' } };
+  }
+  console.log('🔥 SafarisPay Webhook received:', JSON.stringify(body, null, 2));
+
+  if (!verifySafarisPaySignature(SAFARISPAY.webhookSecret, bodyStr, signature)) {
+    console.error('❌ SafarisPay webhook signature mismatch');
+    return { status: 401, body: { success: false, message: 'Invalid signature' } };
+  }
+
+  const event = String(body.event || '').toLowerCase();
+  const status = String(body.status || '').toLowerCase();
+  const chargeId = body.id || body.charge_id || null;
+  const merchantReference = body.merchant_reference || null;
+
+  const isSuccess = event === 'charge.settled' && (status === 'success' || !status);
+  const isFailed = event === 'charge.failed' || status === 'failed';
+
+  let foundTransaction = null;
+  let foundKey = null;
+  for (const [key, value] of global.safarisPayTransactions.entries()) {
+    if (
+      (merchantReference && key === merchantReference) ||
+      (chargeId && (value.safarispay_charge_id === chargeId || value.safarispay_reference === chargeId))
+    ) {
+      foundTransaction = value;
+      foundKey = key;
+      break;
+    }
+  }
+
+  if (!foundTransaction) {
+    console.log(`SafarisPay webhook: transaction not found (charge: ${chargeId || 'none'} | ref: ${merchantReference || 'none'})`);
+    // Fallback ya DB: server inaweza kuwa imerestart; PENDING DepositRequest
+    // yenye charge=<id> au ext=<merchant_reference> ina-credit amount iliyothibitishwa.
+    if (isSuccess && (merchantReference || chargeId)) {
+      try {
+        const pendingReqs = await DepositRequest.findAll({
+          where: { status: 'PENDING' },
+          order: [['createdAt', 'DESC']],
+        });
+        for (const req of pendingReqs) {
+          const note = req.note || '';
+          if (!note.includes('SafarisPay')) continue;
+          const matchesExt = merchantReference && note.includes(`ext=${merchantReference}`);
+          const matchesCharge = chargeId && note.includes(`charge=${chargeId}`);
+          if (!matchesExt && !matchesCharge) continue;
+
+          const txnKey = merchantReference || `SAFARISPAY-DB-${req.id}`;
+          let userPhone = null;
+          try {
+            const u = await userRepository.findById(req.user_id);
+            userPhone = u ? u.phone_number : null;
+          } catch (e) {
+            // endelea na null
+          }
+          const recovered = {
+            user_id: req.user_id,
+            user_phone: userPhone,
+            amount: Number(req.amount) || 0,
+            phone: req.payer_phone || null,
+            status: 'pending',
+            safarispay_charge_id: chargeId || null,
+            safarispay_reference: chargeId || null,
+            deposit_request_id: req.id,
+            created_at: req.createdAt || new Date().toISOString(),
+            recovered: true,
+          };
+          global.safarisPayTransactions.set(txnKey, recovered);
+          console.log(`✅ SafarisPay webhook matched DB DepositRequest ${req.id} (user ${req.user_id}) — crediting`);
+          try {
+            await processSuccessfulSafarisPay(recovered, txnKey, {
+              amount: body.amount,
+              reference: chargeId,
+              channel: body.channel,
+            });
+          } catch (creditErr) {
+            console.error('❌ SafarisPay webhook DB fallback credit failed:', creditErr);
+            return { status: 500, body: { message: 'Webhook received but credit failed' } };
+          }
+          return { status: 200, body: { success: true, message: 'Webhook received', status: 'success' } };
+        }
+      } catch (dbErr) {
+        console.error('SafarisPay webhook DB fallback error:', dbErr.message);
+      }
+    }
+    return { status: 200, body: { message: 'Transaction not found - stored for later' } };
+  }
+
+  if (foundTransaction.status === 'completed') {
+    return { status: 200, body: { message: 'Already processed' } };
+  }
+
+  if (isFailed) {
+    foundTransaction.status = 'failed';
+    foundTransaction.updated_at = new Date().toISOString();
+    global.safarisPayTransactions.set(foundKey, foundTransaction);
+    if (foundTransaction.deposit_request_id) {
+      try {
+        await DepositRequest.update(
+          { status: 'CANCELLED', cancelled_at: new Date() },
+          { where: { id: foundTransaction.deposit_request_id, status: 'PENDING' } }
+        );
+      } catch (e) {
+        console.warn('SafarisPay webhook: failed to cancel deposit request:', e.message);
+      }
+    }
+    return { status: 200, body: { success: true, message: 'Webhook received', status: 'failed' } };
+  }
+
+  if (isSuccess) {
+    try {
+      if (body.amount != null) {
+        const paidTzs = safarisPayMinorToTzs(body.amount);
+        if (Math.abs(paidTzs - Number(foundTransaction.amount)) > 0.01) {
+          console.warn(`SafarisPay webhook amount mismatch for ${foundKey}: paid ${paidTzs} vs expected ${foundTransaction.amount}`);
+        }
+      }
+      console.log(`✅ SafarisPay webhook SUCCESS → crediting user ${foundTransaction.user_id} with ${foundTransaction.amount} TZS`);
+      await processSuccessfulSafarisPay(foundTransaction, foundKey, {
+        amount: body.amount,
+        reference: chargeId,
+        channel: body.channel,
+      });
+    } catch (error) {
+      console.error('❌ Error processing SafarisPay webhook balance update:', error);
+      return { status: 500, body: { message: 'Webhook received but credit failed' } };
+    }
+    return { status: 200, body: { success: true, message: 'Webhook received', status: 'success' } };
+  }
+
+  return { status: 200, body: { success: true, message: 'Webhook received', status: status || 'pending' } };
+};
+
+// GET SafarisPay get_charge?charge_id=... → normalize status.
+async function pollSafarisPayStatus(transaction) {
+  if (!transaction.safarispay_charge_id) return 'pending';
+  try {
+    const response = await axios.get(`${safarisPayBaseUrl()}.get_charge`, {
+      params: { charge_id: transaction.safarispay_charge_id },
+      headers: getSafarisPayHeaders(false),
+      timeout: 15000,
+    });
+    const raw = response.data || {};
+    const charge = raw.message && typeof raw.message === 'object' ? raw.message : raw;
+    const currentStatus = String(charge.status || '').toLowerCase();
+
+    if (currentStatus === 'success') {
+      transaction.lastPolledAmount = charge.amount;
+      transaction.lastPolledChannel = charge.channel;
+      console.log(`[SAFARISPAY] charge ${transaction.safarispay_charge_id} → SUCCESS`);
+      return 'completed';
+    }
+    if (['failed', 'cancelled', 'expired'].includes(currentStatus)) {
+      console.log(`[SAFARISPAY] charge ${transaction.safarispay_charge_id} → ${currentStatus.toUpperCase()}`);
+      return 'failed';
+    }
+    console.log(`[SAFARISPAY] charge ${transaction.safarispay_charge_id} status → ${currentStatus || 'unknown'}`);
+    return 'pending';
+  } catch (e) {
+    console.error(`[SAFARISPAY] status poll error for ${transaction.safarispay_charge_id}:`, e.message);
+    return 'pending';
+  }
+}
+
+// GET /api/money/payment/status/:transactionId (for SafarisPay-originated deposits)
+const checkSafarisPayStatus = async ({ user_id, transactionId }) => {
+  const transaction = global.safarisPayTransactions.get(transactionId);
+  if (!transaction) throw new CustomExceptions('Transaction not found', 404);
+  if (transaction.user_id !== user_id) throw new CustomExceptions('Unauthorized', 403);
+
+  if (transaction.status === 'pending') {
+    const status = await pollSafarisPayStatus(transaction);
+    if (status === 'completed' && transaction.status !== 'completed') {
+      await processSuccessfulSafarisPay(transaction, transactionId, {
+        amount: transaction.lastPolledAmount,
+        reference: transaction.safarispay_charge_id,
+        channel: transaction.lastPolledChannel,
+      });
+    } else if (status === 'failed') {
+      transaction.status = 'failed';
+      transaction.updated_at = new Date().toISOString();
+      global.safarisPayTransactions.set(transactionId, transaction);
+    }
+  }
+
+  return responseBuilder.success({
+    status: 200,
+    message: 'Payment status',
+    data: {
+      transaction_id: transactionId,
+      amount: transaction.amount,
+      phone: transaction.phone,
+      status: transaction.status,
+      gateway: 'safarispay',
+      reference: transaction.safarispay_charge_id || null,
+      channel: transaction.channel || null,
+      created_at: transaction.created_at,
+      updated_at: transaction.updated_at,
+      new_balance: transaction.new_balance || null,
+    },
+  });
+};
+
+// ============ SAFARISPAY RECONCILIATION (SERVER-SIDE SAFETY NET) ============
+
+async function hydratePendingSafarisPayTransactions() {
+  try {
+    const pending = await DepositRequest.findAll({
+      where: { status: 'PENDING' },
+      order: [['createdAt', 'DESC']],
+    });
+    let restored = 0;
+    for (const req of pending) {
+      const note = req.note || '';
+      if (!note.includes('SafarisPay')) continue;
+
+      const chargeMatch = note.match(/charge=([^\s|]+)/);
+      const extMatch = note.match(/ext=([^\s|]+)/);
+      const chargeId = chargeMatch ? chargeMatch[1].trim() : null;
+      const ext = extMatch ? extMatch[1].trim() : null;
+      if (!chargeId) continue;
+
+      const txnKey = ext || `SAFARISPAY-RECOVER-${req.id}`;
+      if (global.safarisPayTransactions.has(txnKey)) continue;
+
+      let userPhone = null;
+      try {
+        const u = await userRepository.findById(req.user_id);
+        userPhone = u ? u.phone_number : null;
+      } catch (e) {
+        // endelea na null
+      }
+
+      global.safarisPayTransactions.set(txnKey, {
+        user_id: req.user_id,
+        user_phone: userPhone,
+        amount: Number(req.amount) || 0,
+        phone: req.payer_phone || null,
+        status: 'pending',
+        safarispay_charge_id: chargeId,
+        safarispay_reference: chargeId,
+        deposit_request_id: req.id,
+        created_at: req.createdAt || new Date().toISOString(),
+        recovered: true,
+      });
+      restored++;
+    }
+    if (restored) console.log(`[SAFARISPAY] rehydrated ${restored} pending deposit(s) from DB`);
+  } catch (e) {
+    console.warn('[SAFARISPAY] hydrate failed:', e.message);
+  }
+}
+
+async function reconcileSafarisPayPendingTransactions() {
+  const pending = [...global.safarisPayTransactions.entries()].filter(
+    ([, v]) => v.status === 'pending' && v.safarispay_charge_id
+  );
+  if (pending.length === 0) return;
+
+  for (const [key, transaction] of pending) {
+    try {
+      const status = await pollSafarisPayStatus(transaction);
+      if (status === 'completed' && transaction.status !== 'completed') {
+        console.log(`[SAFARISPAY] RECONCILE: crediting ${transaction.amount} TZS for user ${transaction.user_id}`);
+        await processSuccessfulSafarisPay(transaction, key, {
+          amount: transaction.lastPolledAmount,
+          reference: transaction.safarispay_charge_id,
+          channel: transaction.lastPolledChannel,
+        });
+      } else if (status === 'failed') {
+        transaction.status = 'failed';
+        transaction.updated_at = new Date().toISOString();
+        global.safarisPayTransactions.set(key, transaction);
+      }
+    } catch (e) {
+      console.error(`[SAFARISPAY] reconcile error for ${key}:`, e.message);
+    }
+  }
+}
+
+function startSafarisPayReconciliation() {
+  hydratePendingSafarisPayTransactions();
+
+  cron.schedule('* * * * *', async () => {
+    try {
+      await hydratePendingSafarisPayTransactions();
+      await reconcileSafarisPayPendingTransactions();
+    } catch (e) {
+      console.error('[SAFARISPAY] reconciliation cron error:', e.message);
+    }
+  });
+
+  setTimeout(() => {
+    hydratePendingSafarisPayTransactions().then(() => reconcileSafarisPayPendingTransactions());
+  }, 8000);
+
+  console.log('[SAFARISPAY] Reconciliation cron started (every minute)');
+}
+
+const runSafarisPayReconciliation = async () => {
+  await hydratePendingSafarisPayTransactions();
+  await reconcileSafarisPayPendingTransactions();
+
+  const tracked = [...global.safarisPayTransactions.values()];
+  const pending = tracked.filter((t) => t.status === 'pending').length;
+  const completed = tracked.filter((t) => t.status === 'completed').length;
+  const failed = tracked.filter((t) => t.status === 'failed').length;
+
+  return responseBuilder.success({
+    status: 200,
+    message: 'SafarisPay reconciliation completed',
+    data: {
+      tracked: tracked.length,
+      pending,
+      completed,
+      failed,
+      details: tracked.slice(0, 50).map((t) => ({
+        user_id: t.user_id,
+        amount: t.amount,
+        status: t.status,
+        safarispay_charge_id: t.safarispay_charge_id || null,
+        deposit_request_id: t.deposit_request_id,
+        new_balance: t.new_balance || null,
+      })),
+    },
+  });
+};
+
 // ============ UNIFIED DEPOSIT DISPATCHER ============
 
-// POST /api/money/deposit - routes to the ACTIVE gateway (DaliPay, PalmPesa, Snipe, AnyPay or TrivaPesa).
+// POST /api/money/deposit - routes to the ACTIVE gateway (SafarisPay, DaliPay, PalmPesa, Snipe, AnyPay or TrivaPesa).
 const initiateDeposit = async ({ user_id, amount, phone_number, provider }) => {
   const gateway = getActiveGateway();
+  if (gateway === 'safarispay') {
+    return depositViaSafarisPay({ user_id, amount, phone_number });
+  }
   if (gateway === 'dalipay') {
     return depositViaDalipay({ user_id, amount, phone_number, provider });
   }
@@ -2430,6 +3047,9 @@ const initiateDeposit = async ({ user_id, amount, phone_number, provider }) => {
 
 // GET /api/money/payment/status/:transactionId - works for ALL gateways.
 const checkDepositStatus = async ({ user_id, transactionId }) => {
+  if (global.safarisPayTransactions.has(transactionId)) {
+    return checkSafarisPayStatus({ user_id, transactionId });
+  }
   if (global.dalipayTransactions.has(transactionId)) {
     return checkDalipayStatus({ user_id, transactionId });
   }
@@ -2862,6 +3482,15 @@ module.exports = {
   // Provider API keys (DB-backed, admin)
   getProviderKeys,
   updateProviderKeys,
+  // SafarisPay (default deposit gateway)
+  depositViaSafarisPay,
+  safarisPayWebhook,
+  checkSafarisPayStatus,
+  // SafarisPay safety-net reconciliation (server-side)
+  startSafarisPayReconciliation,
+  reconcileSafarisPayPendingTransactions,
+  hydratePendingSafarisPayTransactions,
+  runSafarisPayReconciliation,
   // DaliPay
   depositViaDalipay,
   dalipayWebhook,

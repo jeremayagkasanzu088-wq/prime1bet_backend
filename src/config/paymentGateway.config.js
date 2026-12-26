@@ -1,7 +1,7 @@
 // config/paymentGateway.config.js
 // Central place for all payment provider keys + the ACTIVE deposit gateway.
-// Admin anaweza kubadilisha gateway (DaliPay <-> PalmPesa <-> Snipe <-> AnyPay <-> TrivaPesa) bila kuandika upya code.
-// Server inapowaka upya, gateway hurudi kwenye DEFAULT_GATEWAY (trivapesa).
+// Admin anaweza kubadilisha gateway (SafarisPay <-> DaliPay <-> PalmPesa <-> Snipe <-> AnyPay <-> TrivaPesa) bila kuandika upya code.
+// Server inapowaka upya, gateway hurudi kwenye DEFAULT_GATEWAY (safarispay).
 // API keys zimehifadhiwa kwenye DATABASE (table 'api_keys') na ku-seed kutoka
 // defaults hapa mara ya kwanza server inapoanza. Uki-zibadilisha via admin,
 // zinahifadhiwa kwenye DB na kutumika mara moja (bila restart).
@@ -10,6 +10,13 @@ const path = require('path');
 const apiKeyRepository = require('../repositories/apiKey/apiKey.repository');
 
 const PROVIDERS = {
+  safarispay: {
+    name: 'SafarisPay',
+    clientId: process.env.SAFARISPAY_CLIENT_ID || '',
+    apiSecret: process.env.SAFARISPAY_API_SECRET || '',
+    webhookSecret: process.env.SAFARISPAY_WEBHOOK_SECRET || '',
+    baseUrl: 'https://safarispay.com/api/method/payments.payments.merchant_api',
+  },
   trivapesa: {
     name: 'TrivaPesa',
     apiKey: '',
@@ -43,6 +50,7 @@ const PROVIDERS = {
 
 // Fields zinazoweza kuhaririwa (kuhifadhiwa DB) kwa kila provider.
 const CREDENTIAL_FIELDS = {
+  safarispay: ['clientId', 'apiSecret', 'webhookSecret', 'baseUrl'],
   dalipay: ['publicKey', 'secretKey', 'callbackSecret', 'baseUrl'],
   palmpesa: ['apiToken', 'userId', 'baseUrl'],
   snipe: ['apiKey', 'baseUrl'],
@@ -50,7 +58,7 @@ const CREDENTIAL_FIELDS = {
   trivapesa: ['apiKey', 'webhookSecret', 'baseUrl'],
 };
 
-const DEFAULT_GATEWAY = 'trivapesa';
+const DEFAULT_GATEWAY = 'safarispay';
 const SETTINGS_PATH = path.join(__dirname, 'paymentGateway.settings.json');
 
 function readSettings() {
@@ -87,7 +95,7 @@ function getActiveGateway() {
 function setActiveGateway(gateway) {
   const key = String(gateway || '').trim().toLowerCase();
   if (!PROVIDERS[key]) {
-    return { ok: false, error: `Invalid gateway "${gateway}". Chagua dalipay, palmpesa, snipe, anypay au trivapesa.` };
+    return { ok: false, error: `Invalid gateway "${gateway}". Chagua ${Object.keys(PROVIDERS).join(', ')}.` };
   }
   cached = { active: key };
   const persisted = writeSettings(cached);
@@ -157,7 +165,7 @@ function getProviderCredentials() {
 async function updateProviderCredentials(gateway, updates = {}) {
   const key = String(gateway || '').trim().toLowerCase();
   if (!PROVIDERS[key]) {
-    return { ok: false, error: `Invalid gateway "${gateway}". Chagua dalipay, palmpesa, snipe, anypay au trivapesa.` };
+    return { ok: false, error: `Invalid gateway "${gateway}". Chagua ${Object.keys(PROVIDERS).join(', ')}.` };
   }
 
   const allowed = CREDENTIAL_FIELDS[key] || [];
