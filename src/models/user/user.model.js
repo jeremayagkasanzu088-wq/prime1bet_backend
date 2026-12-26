@@ -45,11 +45,11 @@ const User = sequelize.define('User', {
     }
   },
   role: {
-    type: DataTypes.ENUM('USER', 'AGENT', 'ADMIN'),
+    type: DataTypes.ENUM('USER', 'AGENT', 'ADMIN', 'SUPER_ADMIN'),
     allowNull: false,
     defaultValue: 'USER',
     validate: {
-      isIn: [['USER', 'AGENT', 'ADMIN']]
+      isIn: [['USER', 'AGENT', 'ADMIN', 'SUPER_ADMIN']]
     }
   },
   status: {

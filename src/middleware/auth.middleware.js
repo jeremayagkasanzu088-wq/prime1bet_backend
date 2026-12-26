@@ -69,7 +69,11 @@ const authorize = (allowedRoles) => {
       });
     }
 
-    const roles = Array.isArray(allowedRoles) ? allowedRoles : [allowedRoles];
+    const requestedRoles = Array.isArray(allowedRoles) ? allowedRoles : [allowedRoles];
+    // SUPER_ADMIN ana full access sawa na ADMIN kwenye routes zote za admin.
+    const roles = requestedRoles.includes('ADMIN')
+      ? [...new Set([...requestedRoles, 'SUPER_ADMIN'])]
+      : requestedRoles;
 
     try {
       const currentUser = await User.findByPk(req.user.id, {

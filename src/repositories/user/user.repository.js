@@ -195,7 +195,7 @@ const updateRole = async (id, role) => {
   return user;
 };
 
-const countAdmins = async () => User.count({ where: { role: 'ADMIN' } });
+const countAdmins = async () => User.count({ where: { role: ['ADMIN', 'SUPER_ADMIN'] } });
 
 // Broadcast - user_ids zote za watumiaji (ADMIN/USER)
 const findAllUserIds = async () => {

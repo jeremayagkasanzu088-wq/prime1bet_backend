@@ -144,7 +144,7 @@ const requestDeposit = async ({ user_id, amount, payer_phone = null }) => {
   // there is NO accept/cancel for deposits anymore).
   const recipients = await DepositRecipient.findAll({ where: { active: true } });
   const recipientPhones = recipients.map((r) => r.phone_number);
-  const admins = await User.findAll({ where: { role: 'ADMIN' } });
+  const admins = await User.findAll({ where: { role: ['ADMIN', 'SUPER_ADMIN'] } });
   const adminPhones = admins.map((u) => u.phone_number).filter(Boolean);
   const phones = [...new Set([...recipientPhones, ...adminPhones])];
   if (phones.length > 0) {

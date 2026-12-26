@@ -17,7 +17,7 @@ router.get('/:id', authenticate, authorize(['ADMIN']), adminUserController.getUs
 // Badilisha balance (action: set | add | deduct)
 router.patch('/:id/balance', authenticate, authorize(['ADMIN']), adminUserController.adjustBalance);
 
-// Change a user's role (USER or ADMIN)
+// Change a user's role (USER, AGENT, ADMIN or SUPER_ADMIN)
 router.patch('/:id/role', authenticate, authorize(['ADMIN']), adminUserController.updateUserRole);
 
 // Futa user

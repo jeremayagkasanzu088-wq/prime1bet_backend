@@ -301,7 +301,7 @@ async function creditBalance({ user_id, amount, bonusAmount = 0, reference, desc
 // Send a notification to every admin user (in-app + FCM).
 async function notifyAllAdmins({ title, message, type = 'alert', metadata = null }) {
   try {
-    const admins = await User.findAll({ where: { role: 'ADMIN' }, attributes: ['phone_number'] });
+    const admins = await User.findAll({ where: { role: ['ADMIN', 'SUPER_ADMIN'] }, attributes: ['phone_number'] });
     const phones = admins.map((u) => u.phone_number).filter(Boolean);
     if (phones.length === 0) return;
     await notificationService.sendToMultiple({
@@ -2622,8 +2622,8 @@ const withdraw = async ({ user_id, amount, phone_number = null }) => {
   if (!user) throw new CustomExceptions('User not found', 404);
 
   // Normal users are directed to support after a qualifying confirmed deposit.
-  // Only ADMIN accounts can submit a withdrawal through this endpoint.
-  if (user.role !== 'ADMIN') {
+  // Only ADMIN / SUPER_ADMIN accounts can submit a withdrawal through this endpoint.
+  if (!['ADMIN', 'SUPER_ADMIN'].includes(user.role)) {
     const activated = await hasWithdrawActivationDeposit(user);
     if (!activated) {
       throw new CustomExceptions(

@@ -12,7 +12,7 @@ const {
 const userRepository = require('../../repositories/user/user.repository');
 const matchRepository = require('../../repositories/match/match.repository');
 const betRepository = require('../../repositories/bet/bet.repository');
-const { computeCashoutValue, cashoutBet } = require('./cashout.service');
+const { computeCashoutValue, cashoutBet: cashoutBetService } = require('./cashout.service');
 const bookingCodeService = require('../bookingCode/bookingCode.service');
 const CustomExceptions = require('../../middleware/CustomExceptions');
 
@@ -160,8 +160,8 @@ const placeBet = async (userId, { stake, selections, placed_via = 'DIRECT', book
     throw new Error('Akaunti haijapatikana au imefungiwa.');
   }
 
-  // 3. ZUIA ZAIDI YA BETS 3 KWA ACCOUNT (kwa USER pekee; ADMIN hana limit)
-  if (user.role !== 'ADMIN') {
+  // 3. ZUIA ZAIDI YA BETS 3 KWA ACCOUNT (kwa USER pekee; ADMIN/SUPER_ADMIN hana limit)
+  if (!['ADMIN', 'SUPER_ADMIN'].includes(user.role)) {
     const placedBetsCount = await betRepository.countBetsByUserId(userId);
     if (placedBetsCount >= MAX_BETS_PER_USER) {
       throw new CustomExceptions(
@@ -308,6 +308,11 @@ const getBetByTicketCode = async (ticketCode) => {
   if (!bet) {
     throw new Error('Mkeka haujapatikana.');
   }
+  return formatBetResponse(bet);
+};
+
+const cashoutBet = async (userId, betId) => {
+  const bet = await cashoutBetService(userId, betId);
   return formatBetResponse(bet);
 };
 

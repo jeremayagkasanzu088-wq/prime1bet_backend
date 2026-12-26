@@ -103,6 +103,21 @@ const ensureUserSchema = async () => {
     });
     console.log('Migration: users.email column added');
   }
+
+  // Ongeza SUPER_ADMIN kwenye ENUM ya role kwa database iliyopo tayari.
+  try {
+    const [roleColumns] = await sequelize.query("SHOW COLUMNS FROM `users` LIKE 'role'");
+    const roleType = roleColumns?.[0]?.Type || roleColumns?.[0]?.type || '';
+    if (roleType && !String(roleType).includes('SUPER_ADMIN')) {
+      await sequelize.query(
+        "ALTER TABLE `users` MODIFY COLUMN `role` ENUM('USER', 'AGENT', 'ADMIN', 'SUPER_ADMIN') NOT NULL DEFAULT 'USER'"
+      );
+      console.log('Migration: users.role now includes SUPER_ADMIN');
+    }
+  } catch (error) {
+    console.error('Migration: failed to add SUPER_ADMIN to users.role:', error.message);
+    throw error;
+  }
 };
 
 const initModels = async () => {

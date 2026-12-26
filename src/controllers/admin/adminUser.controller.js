@@ -41,7 +41,7 @@ const adjustBalance = async (req, res, next) => {
 
 const deleteUser = async (req, res, next) => {
   try {
-    const result = await adminUserService.deleteUser(req.params.id);
+    const result = await adminUserService.deleteUser(req.params.id, req.user.id);
     return res.status(200).json(result);
   } catch (err) {
     next(err);

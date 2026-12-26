@@ -93,7 +93,24 @@ const adjustBalance = async (userId, action, amount) => {
   });
 };
 
-const deleteUser = async (userId) => {
+const PRIVILEGED_ROLES = ['ADMIN', 'SUPER_ADMIN'];
+const ASSIGNABLE_ROLES = ['USER', 'AGENT', 'ADMIN', 'SUPER_ADMIN'];
+
+const deleteUser = async (userId, actingAdminId) => {
+  const user = await userRepository.findById(userId);
+  if (!user) {
+    throw new CustomExceptions('User not found', 404);
+  }
+  if (String(userId) === String(actingAdminId)) {
+    throw new CustomExceptions('You cannot delete your own account', 400);
+  }
+  if (user.role === 'SUPER_ADMIN') {
+    throw new CustomExceptions('Super Admin cannot be removed or deleted', 403);
+  }
+  if (PRIVILEGED_ROLES.includes(user.role) && await userRepository.countAdmins() <= 1) {
+    throw new CustomExceptions('At least one admin account must remain', 409);
+  }
+
   const deleted = await userRepository.deleteUser(userId);
   if (!deleted) {
     throw new CustomExceptions('User not found', 404);
@@ -106,18 +123,30 @@ const deleteUser = async (userId) => {
 };
 
 const updateUserRole = async (userId, role, actingAdminId) => {
-  if (!['USER', 'ADMIN'].includes(role)) {
-    throw new CustomExceptions("Invalid role - use 'USER' or 'ADMIN'", 400);
-  }
-  if (String(userId) === String(actingAdminId) && role !== 'ADMIN') {
-    throw new CustomExceptions('You cannot remove your own admin role', 400);
+  if (!ASSIGNABLE_ROLES.includes(role)) {
+    throw new CustomExceptions(`Invalid role - use ${ASSIGNABLE_ROLES.map(r => `'${r}'`).join(', ')}`, 400);
   }
 
   const user = await userRepository.findById(userId);
   if (!user) {
     throw new CustomExceptions('User not found', 404);
   }
-  if (user.role === 'ADMIN' && role === 'USER' && await userRepository.countAdmins() <= 1) {
+  if (user.role === 'SUPER_ADMIN') {
+    throw new CustomExceptions('Super Admin cannot be revoked or changed', 403);
+  }
+  // Admin anaweza kujipandisha yeye mwenyewe hadi SUPER_ADMIN, lakini
+  // hawezi kujiondolea uadmin wake mwenyewe (at least one admin remains).
+  if (String(userId) === String(actingAdminId) && role !== 'SUPER_ADMIN') {
+    throw new CustomExceptions('You cannot remove or change your own admin role', 400);
+  }
+  if (user.role === role) {
+    return responseBuilder.success({
+      status: 200,
+      message: `User role is already ${role}`,
+      data: safeUser(user),
+    });
+  }
+  if (PRIVILEGED_ROLES.includes(user.role) && !PRIVILEGED_ROLES.includes(role) && await userRepository.countAdmins() <= 1) {
     throw new CustomExceptions('At least one admin account must remain', 409);
   }
 
